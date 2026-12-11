@@ -1,0 +1,22 @@
+# User configuration, credentials & runtime caches (NEVER commit!)
+data/
+
+# Portable mpv binaries (auto-downloaded by install_dependencies.bat; >100 MB)
+bin/
+
+# Python virtual environment & bytecode caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Personal notes & IDE files
+IDEIAS_MELHORIAS.md
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
