@@ -47,14 +47,19 @@ Click **✨ Video & Audio** in the top bar to adjust GPU shaders and audio DSP l
 - Includes a searchable **Emote Picker (`😊`)** with provider tabs (**All / Twitch / 7TV / BTTV / FFZ**).
 - Sign in via **🟣 Sign In** (or **⚙ Settings**) to send chat messages, view your followed live channels, and browse the **🏠 Explore** directory.
 
-### 4. Multi-Stream, Explore, PiP & System Tray
+### 4. 🎬 Built-In VOD Browser & Native VOD Playback (No Login Required)
+- **🎬 VODs Browser:** Click **🎬 VODs** in the top bar (or right-click any channel in the sidebar) to browse **Past Broadcasts**, **Highlights**, and **Uploads** for any Twitch channel without needing to log in.
+- **Direct URL Support:** Paste any `twitch.tv/videos/...` URL straight into the top bar to start watching immediately.
+- **Full VOD Seek Bar:** Scrub smoothly through timestamps with `-10s` / `+10s` skip controls, full GPU shaders/upscaling (RTX VSR, FSR, CAS), audio DSP, and quality selection.
+
+### 5. Multi-Stream, Explore, PiP & System Tray
 - **⊞ Multi-Stream:** Watch 2 to 4 channels simultaneously in a GPU-accelerated grid with 1-click audio focus.
 - **🏠 Explore:** Browse live Top Streams and Categories directly inside the app.
 - **📌 Picture-in-Picture (PiP):** Always-on-top compact floating window (`Alt+P`).
 - **💬 Fullscreen Chat Overlay:** Semi-transparent chat overlay in Fullscreen mode (`F11` / `Alt+O`).
 - **Live Notifications:** System tray alerts when favorite or followed streamers go live.
 
-### 5. 🌐 Multi-Language Interface
+### 6. 🌐 Multi-Language Interface
 Switch languages live in **⚙ Settings -> Interface & Language**:
 - **English** (default)
 - **Português**

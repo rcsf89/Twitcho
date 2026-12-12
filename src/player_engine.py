@@ -38,6 +38,9 @@ class PlayerEngine(QWidget):
     stats_changed = Signal(str)
     qualities_detected = Signal(list)
     pause_state_changed = Signal(bool)
+    playback_time_changed = Signal(float, float)
+    vod_mode_changed = Signal(bool)
+    _vod_url_resolved = Signal(int, str, str, str)
     _mpv_install_progress = Signal(str)
     _mpv_install_done = Signal(bool, str)
 
@@ -45,6 +48,12 @@ class PlayerEngine(QWidget):
         super().__init__(parent)
         self.config = config
         self.current_channel: str = ""
+        self.current_vod_id: str = ""
+        self.current_vod_title: str = ""
+        self.is_vod: bool = False
+        self._vod_req_id: int = 0
+        self._time_pos: float = 0.0
+        self._duration: float = 0.0
         self.current_quality: str = str(self.config.get("preferred_quality", "best"))
         self._stream_port: int = 0
         self._stream_loaded_for_port: int = 0
@@ -97,6 +106,7 @@ class PlayerEngine(QWidget):
 
         self._mpv_install_progress.connect(self._on_mpv_install_progress)
         self._mpv_install_done.connect(self._on_mpv_install_done)
+        self._vod_url_resolved.connect(self._on_vod_url_resolved)
 
         self.video_surface = QWidget(self)
         self.video_surface.setStyleSheet("background-color: #000000;")
@@ -224,6 +234,8 @@ class PlayerEngine(QWidget):
         self.send_mpv(["observe_property", 5, "hwdec-current"])
         self.send_mpv(["observe_property", 6, "pause"])
         self.send_mpv(["observe_property", 7, "osd-dimensions"])
+        self.send_mpv(["observe_property", 8, "time-pos"])
+        self.send_mpv(["observe_property", 9, "duration"])
 
         # Apply saved Video Shaders & Audio DSP
         self.apply_video_fx()
@@ -281,6 +293,22 @@ class PlayerEngine(QWidget):
         elif name == "osd-dimensions" and isinstance(data, dict):
             self._osd_w = int(data.get("w") or 0)
             self._osd_h = int(data.get("h") or 0)
+        elif name == "time-pos":
+            try:
+                self._time_pos = float(data or 0.0)
+            except Exception:
+                self._time_pos = 0.0
+            if self.is_vod:
+                self.playback_time_changed.emit(self._time_pos, self._duration)
+            return
+        elif name == "duration":
+            try:
+                self._duration = float(data or 0.0)
+            except Exception:
+                self._duration = 0.0
+            if self.is_vod:
+                self.playback_time_changed.emit(self._time_pos, self._duration)
+            return
 
         self._emit_telemetry()
         self._update_upscale_watermark()
@@ -342,7 +370,14 @@ class PlayerEngine(QWidget):
         if not clean_ch:
             return
 
-        is_new_channel = clean_ch != self.current_channel
+        is_new_channel = (clean_ch != self.current_channel) or self.is_vod
+        self.is_vod = False
+        self.current_vod_id = ""
+        self.current_vod_title = ""
+        self._vod_req_id += 1
+        self._time_pos = 0.0
+        self._duration = 0.0
+        self.vod_mode_changed.emit(False)
         self.current_channel = clean_ch
         if quality:
             self.current_quality = quality
@@ -394,15 +429,147 @@ class PlayerEngine(QWidget):
         if is_new_channel:
             threading.Thread(
                 target=self._probe_qualities_worker,
-                args=(sl_exe, clean_ch, list(self._build_common_twitch_args())),
+                args=(sl_exe, f"https://www.twitch.tv/{clean_ch}", list(self._build_common_twitch_args())),
                 daemon=True,
             ).start()
 
-    def _probe_qualities_worker(self, sl_exe: str, channel: str, common_args: List[str]) -> None:
+    def play_vod(
+        self,
+        vod_id: str,
+        quality: Optional[str] = None,
+        channel: str = "",
+        title: str = "",
+    ) -> None:
+        clean_vid = str(vod_id).strip()
+        if "twitch.tv/videos/" in clean_vid:
+            clean_vid = clean_vid.split("twitch.tv/videos/", 1)[1].split("?")[0].split("/")[0].strip()
+        clean_vid = "".join(ch for ch in clean_vid if ch.isdigit())
+        if not clean_vid:
+            return
+
+        is_new_vod = (clean_vid != self.current_vod_id) or (not self.is_vod)
+        self.is_vod = True
+        self.current_vod_id = clean_vid
+        self.current_vod_title = title.strip()
+        if channel:
+            self.current_channel = channel.strip().lower()
+        if quality:
+            self.current_quality = quality
+
+        self._time_pos = 0.0
+        self._duration = 0.0
+        self.vod_mode_changed.emit(True)
+        self.playback_time_changed.emit(0.0, 0.0)
+
+        if not self.ensure_mpv_started():
+            return
+
+        sl_exe = self.get_streamlink_exe()
+        if not sl_exe:
+            return
+
+        self.stop_stream(keep_channel=True)
+
+        self._vid_w = 0
+        self._vid_h = 0
+        self.stats_changed.emit("")
+        display_label = self.current_vod_title or f"VOD #{clean_vid}"
+        self._show_placeholder(
+            f"<div style='text-align:center;'>"
+            f"<h2 style='color:#a970ff;'>{tr('vod.loading', title=display_label)}</h2>"
+            f"<p style='color:#adadb8;'><b>{self.current_quality}</b> • HLS VOD</p>"
+            f"</div>"
+        )
+        self.status_changed.emit(tr("vod.loading", title=display_label))
+
+        if self.current_quality == "best":
+            selector = "1440p60,1440p50,1440p,1080p60,1080p50,1080p,best"
+        elif self.current_quality == "audio_only":
+            selector = "audio_only"
+        else:
+            selector = f"{self.current_quality},best"
+
+        vod_url = f"https://www.twitch.tv/videos/{clean_vid}"
+        self._vod_req_id += 1
+        req_id = self._vod_req_id
+        common_args = list(self._build_common_twitch_args())
+
+        threading.Thread(
+            target=self._resolve_vod_worker,
+            args=(req_id, sl_exe, vod_url, selector, common_args, clean_vid),
+            daemon=True,
+        ).start()
+
+        if is_new_vod:
+            threading.Thread(
+                target=self._probe_qualities_worker,
+                args=(sl_exe, vod_url, common_args),
+                daemon=True,
+            ).start()
+
+    def _resolve_vod_worker(
+        self,
+        req_id: int,
+        sl_exe: str,
+        vod_url: str,
+        selector: str,
+        common_args: List[str],
+        vod_id: str,
+    ) -> None:
         try:
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(
-                [sl_exe, "--json", *common_args, f"https://www.twitch.tv/{channel}"],
+                [sl_exe, "--stream-url", *common_args, vod_url, selector],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                creationflags=creation_flags,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+                stream_url = next((ln for ln in reversed(lines) if ln.startswith("http")), "")
+                if stream_url:
+                    self._vod_url_resolved.emit(req_id, stream_url, "", vod_id)
+                    return
+            err_msg = (proc.stderr or proc.stdout or "Could not resolve VOD stream URL.").strip()
+            last_line = err_msg.splitlines()[-1] if err_msg else "VOD unavailable."
+            self._vod_url_resolved.emit(req_id, "", last_line, vod_id)
+        except Exception as exc:
+            self._vod_url_resolved.emit(req_id, "", str(exc), vod_id)
+
+    def _on_vod_url_resolved(self, req_id: int, stream_url: str, err: str, vod_id: str) -> None:
+        if req_id != self._vod_req_id or not self.is_vod:
+            return
+        if err or not stream_url:
+            self._show_placeholder(
+                f"<div style='text-align:center;'>"
+                f"<h2 style='color:#ff6b6b;'>{tr('vod.err_title')}</h2>"
+                f"<p style='color:#efeff1; font-size:13px;'>{err}</p>"
+                f"</div>"
+            )
+            self.status_changed.emit(tr("vod.err_status"))
+            return
+
+        display_label = self.current_vod_title or f"VOD #{vod_id}"
+        if self.current_quality == "audio_only":
+            self._show_placeholder(
+                f"<div style='text-align:center;'>"
+                f"<h2 style='color:#a970ff;'>🎵 Audio Only — {display_label}</h2>"
+                f"<p style='color:#adadb8;'>VOD #{vod_id}</p></div>"
+            )
+        else:
+            self._hide_placeholder()
+
+        self.send_mpv(["loadfile", stream_url, "replace"])
+        self.send_mpv(["set_property", "pause", False])
+        self.send_mpv(["set_property", "speed", 1.0])
+        self.status_changed.emit(tr("vod.playing", title=display_label, quality=self.current_quality))
+
+    def _probe_qualities_worker(self, sl_exe: str, target_url: str, common_args: List[str]) -> None:
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                [sl_exe, "--json", *common_args, target_url],
                 capture_output=True,
                 text=True,
                 timeout=12,
@@ -486,14 +653,23 @@ class PlayerEngine(QWidget):
     def stop_stream(self, keep_channel: bool = False) -> None:
         if not keep_channel:
             self.current_channel = ""
+            self.current_vod_id = ""
+            self.current_vod_title = ""
+            self.is_vod = False
+            self._vod_req_id += 1
+            self.vod_mode_changed.emit(False)
         self._stream_loaded_for_port = 0
+        self._time_pos = 0.0
+        self._duration = 0.0
         self.send_mpv(["stop"])
         if self.streamlink_proc.state() != QProcess.ProcessState.NotRunning:
             self.streamlink_proc.kill()
             self.streamlink_proc.waitForFinished(800)
 
     def reload_stream(self) -> None:
-        if self.current_channel:
+        if self.is_vod and self.current_vod_id:
+            self.play_vod(self.current_vod_id, self.current_quality, self.current_channel, self.current_vod_title)
+        elif self.current_channel:
             self.play_channel(self.current_channel, self.current_quality)
 
     def _welcome_html(self) -> str:
@@ -575,6 +751,21 @@ class PlayerEngine(QWidget):
     # ------------------------------------------------------------------
     def toggle_pause(self) -> None:
         self.send_mpv(["cycle", "pause"])
+
+    def seek_to(self, seconds: float) -> None:
+        if not self.is_vod:
+            return
+        pos = max(0.0, float(seconds))
+        self.send_mpv(["seek", pos, "absolute"])
+
+    def seek_relative(self, delta: float) -> None:
+        if not self.is_vod:
+            return
+        self.send_mpv(["seek", float(delta), "relative"])
+
+    def set_playback_speed(self, speed: float) -> None:
+        spd = max(0.25, min(3.0, float(speed)))
+        self.send_mpv(["set_property", "speed", spd])
 
     def set_volume(self, volume: int) -> None:
         vol = max(0, min(150, int(volume)))

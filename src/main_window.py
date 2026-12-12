@@ -30,6 +30,7 @@ from .login_dialog import QuickLoginDialog
 from .multistream import MultiStreamDialog
 from .player_engine import PlayerEngine
 from .twitch_api import ChannelStatusFetcher, FollowedStreamsFetcher
+from .vod_widget import VodBrowserWidget, _fmt_duration
 
 
 def _make_app_icon() -> QIcon:
@@ -174,6 +175,11 @@ class TwitchoMainWindow(QMainWindow):
         self.btn_explore.clicked.connect(self.toggle_explore)
         layout.addWidget(self.btn_explore)
 
+        self.btn_vods = QPushButton(tr("nav.vods"))
+        self.btn_vods.setToolTip(tr("nav.vods_tip"))
+        self.btn_vods.clicked.connect(self.toggle_vods)
+        layout.addWidget(self.btn_vods)
+
         self.btn_multi = QPushButton(tr("nav.multi"))
         self.btn_multi.setToolTip(tr("nav.multi_tip"))
         self.btn_multi.clicked.connect(self.open_multistream)
@@ -273,15 +279,70 @@ class TwitchoMainWindow(QMainWindow):
         self.player.stats_changed.connect(self._on_player_stats)
         self.player.qualities_detected.connect(self._on_qualities_detected)
         self.player.pause_state_changed.connect(self._on_pause_changed)
+        self.player.playback_time_changed.connect(self._on_vod_time_changed)
+        self.player.vod_mode_changed.connect(self._on_vod_mode_changed)
 
         self.explore_widget = ExploreWidget(self.config, pane)
         self.explore_widget.channel_selected.connect(self.open_channel)
         self.explore_widget.login_requested.connect(self.open_quick_login)
 
+        self.vod_widget = VodBrowserWidget(self.config, pane)
+        self.vod_widget.vod_selected.connect(self.open_vod)
+
         self.center_stack.addWidget(self.player)
         self.center_stack.addWidget(self.explore_widget)
+        self.center_stack.addWidget(self.vod_widget)
         self.center_stack.setCurrentWidget(self.player)
         layout.addWidget(self.center_stack, 1)
+
+        # VOD Seek Bar (visible only during VOD playback)
+        self._vod_seeking = False
+        self._vod_duration = 0.0
+        self.vod_bar = QWidget(pane)
+        self.vod_bar.setObjectName("ControlBar")
+        self.vod_bar.setFixedHeight(34)
+        self.vod_bar.setVisible(False)
+        vctrl = QHBoxLayout(self.vod_bar)
+        vctrl.setContentsMargins(10, 2, 10, 2)
+        vctrl.setSpacing(8)
+
+        self.btn_seek_back = QPushButton("⏪ 10s")
+        self.btn_seek_back.setFixedHeight(24)
+        self.btn_seek_back.clicked.connect(lambda: self.player.seek_relative(-10.0))
+        vctrl.addWidget(self.btn_seek_back)
+
+        self.lbl_vod_pos = QLabel("0:00")
+        self.lbl_vod_pos.setStyleSheet("color:#efeff1; font-size:11.5px; font-weight:600;")
+        self.lbl_vod_pos.setFixedWidth(54)
+        self.lbl_vod_pos.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        vctrl.addWidget(self.lbl_vod_pos)
+
+        self.sl_vod_seek = QSlider(Qt.Orientation.Horizontal)
+        self.sl_vod_seek.setRange(0, 1000)
+        self.sl_vod_seek.sliderPressed.connect(self._on_vod_slider_pressed)
+        self.sl_vod_seek.sliderReleased.connect(self._on_vod_slider_released)
+        self.sl_vod_seek.sliderMoved.connect(self._on_vod_slider_moved)
+        vctrl.addWidget(self.sl_vod_seek, 1)
+
+        self.lbl_vod_dur = QLabel("0:00")
+        self.lbl_vod_dur.setStyleSheet("color:#adadb8; font-size:11.5px;")
+        self.lbl_vod_dur.setFixedWidth(54)
+        vctrl.addWidget(self.lbl_vod_dur)
+
+        self.btn_seek_fwd = QPushButton("10s ⏩")
+        self.btn_seek_fwd.setFixedHeight(24)
+        self.btn_seek_fwd.clicked.connect(lambda: self.player.seek_relative(10.0))
+        vctrl.addWidget(self.btn_seek_fwd)
+
+        self.cmb_vod_speed = QComboBox()
+        self.cmb_vod_speed.setFixedWidth(68)
+        for spd in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0):
+            self.cmb_vod_speed.addItem(f"{spd:g}x", spd)
+        self.cmb_vod_speed.setCurrentIndex(2)
+        self.cmb_vod_speed.currentIndexChanged.connect(self._on_vod_speed_changed)
+        vctrl.addWidget(self.cmb_vod_speed)
+
+        layout.addWidget(self.vod_bar)
 
         # Bottom Controls
         self.control_bar = QWidget(pane)
@@ -376,18 +437,29 @@ class TwitchoMainWindow(QMainWindow):
         return s.split("/")[0].split("?")[0].strip()
 
     def _on_open_from_input(self) -> None:
-        ch = self._clean_channel_name(self.ed_channel.text())
+        raw = self.ed_channel.text().strip()
+        if "twitch.tv/videos/" in raw.lower():
+            vid = raw.lower().split("twitch.tv/videos/", 1)[1].split("?")[0].split("/")[0].strip()
+            vid = "".join(c for c in vid if c.isdigit())
+            if vid:
+                self.open_vod({"id": vid, "title": f"VOD #{vid}", "channel": ""})
+                return
+        ch = self._clean_channel_name(raw)
         if ch:
             self.open_channel(ch)
+
+    def _set_nav_active(self, active_btn: Optional[QPushButton] = None) -> None:
+        for btn in (self.btn_explore, self.btn_vods):
+            btn.setObjectName("PrimaryBtn" if btn is active_btn else "")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
 
     def open_channel(self, channel: str) -> None:
         clean = self._clean_channel_name(channel)
         if not clean:
             return
         self.center_stack.setCurrentWidget(self.player)
-        self.btn_explore.setObjectName("")
-        self.btn_explore.style().unpolish(self.btn_explore)
-        self.btn_explore.style().polish(self.btn_explore)
+        self._set_nav_active(None)
 
         self.ed_channel.setText(clean)
         self.config.set("last_channel", clean)
@@ -397,16 +469,91 @@ class TwitchoMainWindow(QMainWindow):
         self.player.play_channel(clean, qual_code)
         self.chat_widget.join_channel(clean)
 
+    def open_vod(self, vod: Dict[str, Any]) -> None:
+        vid = str(vod.get("id") or "").strip()
+        if not vid:
+            return
+        channel = str(vod.get("channel") or "").strip().lower()
+        title = str(vod.get("title") or f"VOD #{vid}")
+        self.center_stack.setCurrentWidget(self.player)
+        self._set_nav_active(None)
+
+        if channel:
+            self.ed_channel.setText(channel)
+            self._update_fav_button(channel)
+        else:
+            self.ed_channel.setText(f"https://www.twitch.tv/videos/{vid}")
+
+        qual_code = str(self.cmb_quality.currentData() or "best")
+        self.cmb_vod_speed.blockSignals(True)
+        self.cmb_vod_speed.setCurrentIndex(2)
+        self.cmb_vod_speed.blockSignals(False)
+        self.player.play_vod(vid, qual_code, channel=channel, title=title)
+
     def toggle_explore(self) -> None:
         if self.center_stack.currentWidget() is self.explore_widget:
             self.center_stack.setCurrentWidget(self.player)
-            self.btn_explore.setObjectName("")
+            self._set_nav_active(None)
         else:
             self.center_stack.setCurrentWidget(self.explore_widget)
-            self.btn_explore.setObjectName("PrimaryBtn")
+            self._set_nav_active(self.btn_explore)
             self.explore_widget.refresh()
-        self.btn_explore.style().unpolish(self.btn_explore)
-        self.btn_explore.style().polish(self.btn_explore)
+
+    def toggle_vods(self) -> None:
+        if self.center_stack.currentWidget() is self.vod_widget:
+            self.center_stack.setCurrentWidget(self.player)
+            self._set_nav_active(None)
+        else:
+            self.center_stack.setCurrentWidget(self.vod_widget)
+            self._set_nav_active(self.btn_vods)
+            ch = self.player.current_channel or self._clean_channel_name(self.ed_channel.text())
+            if ch and not self.vod_widget.ed_channel.text().strip():
+                self.vod_widget.load_channel(ch)
+
+    def open_channel_vods(self, channel: str) -> None:
+        clean = self._clean_channel_name(channel)
+        if not clean:
+            return
+        self.center_stack.setCurrentWidget(self.vod_widget)
+        self._set_nav_active(self.btn_vods)
+        self.vod_widget.load_channel(clean)
+
+    def _on_vod_mode_changed(self, is_vod: bool) -> None:
+        self.vod_bar.setVisible(is_vod)
+        if not is_vod:
+            self._vod_duration = 0.0
+            self.lbl_vod_pos.setText("0:00")
+            self.lbl_vod_dur.setText("0:00")
+            self.sl_vod_seek.setValue(0)
+
+    def _on_vod_time_changed(self, pos: float, dur: float) -> None:
+        self._vod_duration = max(0.0, dur)
+        if not self._vod_seeking:
+            self.lbl_vod_pos.setText(_fmt_duration(int(pos)))
+            self.lbl_vod_dur.setText(_fmt_duration(int(dur)))
+            if dur > 0:
+                val = int(min(1000, max(0, (pos / dur) * 1000)))
+                self.sl_vod_seek.blockSignals(True)
+                self.sl_vod_seek.setValue(val)
+                self.sl_vod_seek.blockSignals(False)
+
+    def _on_vod_slider_pressed(self) -> None:
+        self._vod_seeking = True
+
+    def _on_vod_slider_moved(self, val: int) -> None:
+        if self._vod_duration > 0:
+            target = (val / 1000.0) * self._vod_duration
+            self.lbl_vod_pos.setText(_fmt_duration(int(target)))
+
+    def _on_vod_slider_released(self) -> None:
+        self._vod_seeking = False
+        if self._vod_duration > 0:
+            target = (self.sl_vod_seek.value() / 1000.0) * self._vod_duration
+            self.player.seek_to(target)
+
+    def _on_vod_speed_changed(self) -> None:
+        spd = float(self.cmb_vod_speed.currentData() or 1.0)
+        self.player.set_playback_speed(spd)
 
     def open_multistream(self) -> None:
         if self._multi_dialog is None or not self._multi_dialog.isVisible():
@@ -451,7 +598,14 @@ class TwitchoMainWindow(QMainWindow):
     def _on_quality_selected(self) -> None:
         qual = str(self.cmb_quality.currentData() or "best")
         self.config.set("preferred_quality", qual)
-        if self.player.current_channel:
+        if self.player.is_vod and self.player.current_vod_id:
+            self.player.play_vod(
+                self.player.current_vod_id,
+                qual,
+                channel=self.player.current_channel,
+                title=self.player.current_vod_title,
+            )
+        elif self.player.current_channel:
             self.player.play_channel(self.player.current_channel, qual)
 
     # ------------------------------------------------------------------
@@ -621,9 +775,12 @@ class TwitchoMainWindow(QMainWindow):
         menu = QMenu(self)
         act_open = QAction(tr("sidebar.ctx_open", channel=ch), self)
         act_open.triggered.connect(lambda: self.open_channel(str(ch)))
+        act_vods = QAction(tr("sidebar.ctx_vods", channel=ch), self)
+        act_vods.triggered.connect(lambda: self.open_channel_vods(str(ch)))
         act_rem = QAction(tr("sidebar.ctx_remove"), self)
         act_rem.triggered.connect(lambda: self._remove_favorite(str(ch)))
         menu.addAction(act_open)
+        menu.addAction(act_vods)
         menu.addSeparator()
         menu.addAction(act_rem)
         menu.exec(self.fav_list.mapToGlobal(pos))
@@ -813,6 +970,8 @@ class TwitchoMainWindow(QMainWindow):
         self.btn_fav.setToolTip(tr("nav.fav_tip"))
         self.btn_explore.setText(tr("nav.explore"))
         self.btn_explore.setToolTip(tr("nav.explore_tip"))
+        self.btn_vods.setText(tr("nav.vods"))
+        self.btn_vods.setToolTip(tr("nav.vods_tip"))
         self.btn_multi.setText(tr("nav.multi"))
         self.btn_multi.setToolTip(tr("nav.multi_tip"))
         self.btn_fx.setText(tr("nav.fx"))
@@ -848,6 +1007,7 @@ class TwitchoMainWindow(QMainWindow):
             self._fx_dialog = None
 
         self.explore_widget.retranslate_ui()
+        self.vod_widget.retranslate_ui()
         self.player.retranslate_ui()
         self.chat_widget.refresh_language()
 

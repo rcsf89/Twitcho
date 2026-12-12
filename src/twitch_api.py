@@ -152,3 +152,111 @@ class FollowedStreamsFetcher(QObject):
 
         streams.sort(key=lambda x: (-x["viewers"], x["login"]))
         self.followed_updated.emit(streams)
+
+
+class ChannelVodsFetcher(QObject):
+    """Fetches recent VODs for a Twitch channel using Twitch's public GQL endpoint (no login required)."""
+
+    vods_loaded = Signal(str, list, str)  # (channel, vods_list, error_msg)
+
+    _GQL_URL = "https://gql.twitch.tv/gql"
+    _PUBLIC_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
+
+    def __init__(self, parent: QObject = None) -> None:
+        super().__init__(parent)
+        self._req_id = 0
+
+    def fetch(self, channel: str, broadcast_type: str = "ARCHIVE", limit: int = 30) -> None:
+        clean = channel.strip().lower()
+        for prefix in ("https://www.twitch.tv/", "http://www.twitch.tv/", "twitch.tv/"):
+            if clean.startswith(prefix):
+                clean = clean[len(prefix) :]
+        clean = clean.split("/")[0].split("?")[0].strip()
+        if not clean:
+            self.vods_loaded.emit("", [], "Invalid channel name")
+            return
+
+        self._req_id += 1
+        req_id = self._req_id
+        threading.Thread(
+            target=self._worker,
+            args=(req_id, clean, broadcast_type, limit),
+            daemon=True,
+        ).start()
+
+    def _worker(self, req_id: int, channel: str, broadcast_type: str, limit: int) -> None:
+        vods: List[Dict[str, Any]] = []
+        err = ""
+        try:
+            type_filter = f", type: {broadcast_type}" if broadcast_type in ("ARCHIVE", "HIGHLIGHT", "UPLOAD") else ""
+            query = (
+                "query($login: String!, $first: Int!) {"
+                "  user(login: $login) {"
+                "    login"
+                "    displayName"
+                f"    videos(first: $first, sort: TIME{type_filter}) {{"
+                "      edges {"
+                "        node {"
+                "          id"
+                "          title"
+                "          lengthSeconds"
+                "          viewCount"
+                "          publishedAt"
+                "          broadcastType"
+                "          previewThumbnailURL(width: 320, height: 180)"
+                "          game { displayName }"
+                "        }"
+                "      }"
+                "    }"
+                "  }"
+                "}"
+            )
+            body = json.dumps(
+                {"query": query, "variables": {"login": channel, "first": limit}}
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                self._GQL_URL,
+                data=body,
+                headers={
+                    "Client-ID": self._PUBLIC_CLIENT_ID,
+                    "Content-Type": "application/json",
+                    "User-Agent": "TwitchoDesktop/1.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+
+            user = (payload.get("data") or {}).get("user")
+            if not user:
+                err = f"Channel '{channel}' not found."
+            else:
+                display_name = str(user.get("displayName") or channel)
+                login = str(user.get("login") or channel).lower()
+                edges = ((user.get("videos") or {}).get("edges")) or []
+                for edge in edges:
+                    node = (edge or {}).get("node") or {}
+                    vid = str(node.get("id") or "").strip()
+                    if not vid:
+                        continue
+                    game_obj = node.get("game") or {}
+                    vods.append(
+                        {
+                            "id": vid,
+                            "channel": login,
+                            "display_name": display_name,
+                            "title": str(node.get("title") or f"VOD {vid}"),
+                            "duration": int(node.get("lengthSeconds") or 0),
+                            "views": int(node.get("viewCount") or 0),
+                            "published_at": str(node.get("publishedAt") or ""),
+                            "broadcast_type": str(node.get("broadcastType") or ""),
+                            "thumbnail": str(node.get("previewThumbnailURL") or ""),
+                            "game": str(game_obj.get("displayName") or ""),
+                            "url": f"https://www.twitch.tv/videos/{vid}",
+                        }
+                    )
+        except Exception as exc:
+            err = str(exc)
+
+        if req_id == self._req_id:
+            self.vods_loaded.emit(channel, vods, err)
